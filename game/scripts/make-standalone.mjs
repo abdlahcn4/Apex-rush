@@ -99,6 +99,8 @@ const shim = `<script>
 // String.replace would expand those into the matched text (re-injecting the old <script> tag).
 html = html
   .replace('<title>Apex Rush — 3D LAN Racing</title>', '<title>Apex Rush — Standalone (offline)</title>')
+  // offline copy has no server to inject the stamp, so bake it in here
+  .replaceAll('__APEX_BUILD__', `${(process.env.APEX_BUILD || 'standalone').trim()}`)
   .replace('  <link rel="stylesheet" href="/style.css" />', () => `  <style>\n${css}\n  </style>`)
   .replace('  <script type="importmap">{ "imports": { "three": "/vendor/three.module.js" } }</script>\n', '')
   .replace('  <script src="/vendor/socket.io.min.js"></script>\n', () => `  ${shim}\n`)

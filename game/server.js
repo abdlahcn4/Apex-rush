@@ -16,6 +16,8 @@
  */
 const http = require("http");
 const os = require("os");
+const fs = require("fs");
+const path = require("path");
 const next = require("next");
 
 const port = parseInt(process.env.PORT || "3000", 10);
@@ -25,7 +27,77 @@ const app = next({ dev, hostname: "0.0.0.0", port });
 let handle = null;
 const pending = [];
 
+/* ---------------- fresh-asset plumbing ----------------
+ * Browsers (and proxies in front of a preview URL) happily serve a stale copy of an
+ * ES-module graph, which looks exactly like "my change did nothing". Two defences:
+ *   1. every game asset is served with no-store, and
+ *   2. every module URL carries the build stamp, including the relative imports inside
+ *      each module, so a new build is a new URL all the way down the graph.
+ */
+const PUBLIC_DIR = path.join(__dirname, "public");
+function buildStamp() {
+  let h = "";
+  try {
+    h = require("child_process").execSync("git rev-parse --short HEAD", { cwd: __dirname }).toString().trim();
+  } catch {
+    h = "";
+  }
+  const t = Math.floor(Date.now() / 1000).toString(36);
+  return `${h || "local"}-${t}`;
+}
+const STAMP = (process.env.APEX_BUILD || "").trim() || buildStamp();
+
+const NO_STORE = {
+  "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+  Pragma: "no-cache",
+  Expires: "0",
+};
+
+/** Point every relative import at this build, so no layer can serve an old graph. */
+function stampImports(src) {
+  return src.replace(/(\bfrom\s*|\bimport\s*\()(['"])(\.\/[^'"]+?)\2/g,
+    (m, pre, q, spec) => `${pre}${q}${spec}${spec.includes("?") ? "&" : "?"}v=${STAMP}${q}`);
+}
+
+function send(res, status, type, body) {
+  res.writeHead(status, { "Content-Type": type, "Content-Length": Buffer.byteLength(body), ...NO_STORE });
+  res.end(body);
+}
+
+function serveFreshAssets(req, res) {
+  const url = (req.url || "/").split("?")[0];
+  // game modules: served from disk, import-stamped
+  const js = /^\/js\/([\w.-]+\.js)$/.exec(url);
+  if (js) {
+    const file = path.join(PUBLIC_DIR, "js", js[1]);
+    if (!file.startsWith(path.join(PUBLIC_DIR, "js")) || !fs.existsSync(file)) return false;
+    send(res, 200, "application/javascript; charset=UTF-8", stampImports(fs.readFileSync(file, "utf8")));
+    return true;
+  }
+  // the HTML shell and the offline single-file build: inject the stamp
+  const html = url === "/" || url === "/index.html" || url === "/apex-rush-standalone.html";
+  if (html) {
+    const file = url === "/apex-rush-standalone.html"
+      ? path.join(__dirname, "..", "apex-rush-standalone.html")
+      : path.join(PUBLIC_DIR, "index.html");
+    if (!fs.existsSync(file)) return false;
+    const body = fs.readFileSync(file, "utf8")
+      .replaceAll("__APEX_BUILD__", STAMP)
+      .replace('<meta name="apex-build" content=""', `<meta name="apex-build" content="${STAMP}"`);
+    send(res, 200, "text/html; charset=UTF-8", body);
+    return true;
+  }
+  if (url === "/style.css") {
+    const file = path.join(PUBLIC_DIR, "style.css");
+    if (!fs.existsSync(file)) return false;
+    send(res, 200, "text/css; charset=UTF-8", fs.readFileSync(file));
+    return true;
+  }
+  return false;
+}
+
 const server = http.createServer((req, res) => {
+  if (serveFreshAssets(req, res)) return;
   if (handle) return handle(req, res);
   pending.push([req, res]);
 });
