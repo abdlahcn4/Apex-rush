@@ -20,6 +20,17 @@ A complete Three.js arcade racer with single-player modes and a **LAN multiplaye
 - PC and phones on the **same Wi-Fi** for multiplayer
 - PostgreSQL — **optional**, only for the LAN leaderboard; the game is fully playable without it
 
+## Play with no setup (single file)
+
+`apex-rush-standalone.html` in the repo root is the whole game — CSS, Three.js, track data and
+all game modules — inlined into one ~700 KB file. Double-click it (or drag it into a browser):
+no Node, no `npm install`, no server, works offline.
+
+- Solo modes, garage, upgrades, saves (`localStorage`) all work.
+- LAN multiplayer is the only thing that needs the host below; in the single file the lobby says so
+  instead of failing.
+- Rebuild it any time after editing the game: `cd game && npm run standalone`
+
 ## Install & run (host PC)
 
 ```bash
@@ -111,6 +122,7 @@ npm run build      # production build
 npm run start      # next start (multiplayer auto-attaches)
 npm run lint       # eslint (vendored bundles ignored)
 npm run typecheck  # tsc --noEmit
+npm run standalone # bundle the game into ../apex-rush-standalone.html (offline, one file)
 ```
 
 ## Balance harness
