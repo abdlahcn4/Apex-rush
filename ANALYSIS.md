@@ -288,6 +288,10 @@ cd .. && node tools/headless-sim/sim.mjs
 node tools/headless-sim/drawcalls.mjs      # §5.1 draw calls / instancing
 node tools/headless-sim/subdiv-check.mjs   # §5.2 subdivision surface (watertight, smoothness, cost)
 node tools/headless-sim/render-audit.mjs   # §7 the twelve-point graphics checklist
+node tools/headless-sim/audio-check.mjs    # §8.2 engine synth + backfire, numerically
+node tools/headless-sim/camera-check.mjs   # §8.3 free-look orbit maths
+node tools/headless-sim/car-render.mjs     # §8.1 renders cars-contact-sheet.png (software rasteriser)
+node tools/headless-sim/car-render.mjs --traffic   # traffic-contact-sheet.png
 ```
 
 The harness prints track geometry, per-difficulty AI laps, player pace, checkpoint survivability per skill
@@ -321,7 +325,104 @@ items (6, 11) are deliberately not implemented and are documented as such rather
 
 ---
 
-## 8. Verdict
+## 8. Cars, engine sound and free-look camera
+
+Three complaints drove this round: the cars did not read as real cars, the engine did not sound like an
+engine and had no backfire, and the camera could not be turned freely on phone or PC.
+
+### 8.1 Car bodies: procedural, sculpted, still inside the budget
+
+Real car *assets* were investigated first and rejected, on the record:
+
+| Candidate | Result |
+|---|---|
+| `three.js` `examples/models/gltf/ferrari.glb` (r150) | 358 788 tris — 1.5× the whole game's triangle budget for one car — **and Draco-compressed**, so it needs the wasm decoder, which breaks the offline single-file build. Licensing of the Ferrari branding is also unresolved. |
+| Khronos `glTF-Sample-Models` `ToyCar` / `Buggy` | toy/top-down van and an off-road buggy — not a road car |
+| BabylonJS `Assets/meshes` | one generic `car.glb` — lower detail than the game's own models |
+| `pmndrs/drei-assets` | no vehicle models |
+
+So the models are **generated**, which also keeps the single-file export, the draw-call budget and the paint
+system intact. What changed in `cars.js`:
+
+* **Wheel arches.** Every arch now has a painted flare (torus segment, 18 sides) plus a dark lip. Wheels
+  intersecting a smooth flank was the single strongest "not a car" cue.
+* **A real greenhouse.** Body-coloured A/B/C pillars, a beltline trim and a roof cap sized from the
+  *post-bevel* glass width turn the extruded glass block into a window frame. Glass went from `0x0b1018`
+  (a black hole) to `0x1b2733` with `envMapIntensity 2.1`, so the PMREM sky actually reads in it.
+* **Body sculpt.** Bodywork is still an extruded side profile — cheap, and it already carries the arch
+  cut-outs — but `sculptShell()` then moves every shell vertex in X: 13 % narrower at the nose and tail
+  (full width is kept across the axles) and 12 % narrower above the shoulder. A constant-width slab was the
+  second strongest cue; this gives the flanks a waist.
+* **Front and rear end.** Splitter, upper grille with slats, brake ducts, LED signature strips over the
+  existing lamp units; diffuser vanes, quad chrome exhausts tucked flush with the fascia, and rear wing
+  struts lowered so the GT wing stops looking like a shelf. Front fender vents, bonnet louvres, door shut
+  lines and handles.
+* **Traffic fleet.** The `sedan`/`suv`/`van` types were one box plus one glass box. They now use the same
+  profile machinery (`carShellGeometry` → `sculptShell` → `carCabinGeometry`) at a low-poly tessellation
+  (`lowPoly`, bevel 1 / curve 4 segments) with a painted roof cap. The truck stays boxy, because a truck is.
+
+Cost, measured with `drawcalls.mjs` (worst case = traffic mode, ultra, 6 cars + 33 traffic):
+
+| | before | after |
+|---|---|---|
+| worst-case draw calls | 231 | **234** |
+| worst-case triangles | 246 k | **269 k** |
+| player car | 25 draws / 4.1 k tris | 27 draws / 13.3 k tris (ultra) |
+| traffic, 33 cars | 55 draws / 9 k tris | 58 draws / 19 k tris |
+
+Every added part reuses an existing material, and `mergeByMaterial()` folds them into one mesh per
+material, so the detail is nearly free in draw calls: +3 for the whole scene. Tail-light and stripe
+materials used to be constructed per car; they are now shared, which is also what keeps `M.light`/`M.stripe`
+out of `disposeModel()`'s reach (`userData.shared`).
+
+Because there is no browser in this sandbox, the models are verified two ways: geometrically (bounding
+boxes, mesh/triangle census, arch-vs-wheel placement) and **visually**, with a software rasteriser
+(`tools/headless-sim/car-render.mjs`) that z-buffers the real geometry with a Lambert + metal/clearcoat +
+emissive shading stand-in for the game's PBR. It writes `cars-contact-sheet.png` (6 cars × 3 views) and, with
+`--traffic`, `traffic-contact-sheet.png`. The measurements along the way caught three real bugs: exhausts
+hanging 0.23 m behind the bumper, a duplicated headlight unit that made the nose read as white slabs, and
+roof caps keyed off the pre-bevel cabin width so the glass poked through.
+
+**Caveat, stated plainly:** the contact sheet is a shading approximation, not the game's renderer. It shows
+the *shapes* honestly; colour and reflection response will differ on the GPU, where the paint is
+clearcoat `MeshPhysicalMaterial` under a PMREM sky.
+
+### 8.2 Engine sound and backfire
+
+The old engine was a stack of detuned oscillators that did not track firing order. `audio.js` is rewritten as
+a V8 model:
+
+* **Firing frequency** `f = rpm / 60 × (cylinders / 2)` — the harness confirms 900 rpm → 60.0 Hz,
+  4500 → 300.0 Hz, 7800 → 520.0 Hz.
+* **Harmonic stack** on that fundamental: `h1 = f`, `h2 = 2.02 f` (slightly detuned octave), `h3 = f/2`
+  (half-order rumble), `h4 = f/4`; a **noise layer** band-passed at `f × 5.5` for combustion roughness, an
+  intake layer, and a `tanh(x × 2.6)` saturator at 2× oversampling (1 024-point curve) for the exhaust
+  bark. Chain: engine → shaper → peaking 180 Hz (+6 dB) → lowpass (Q 1.6, 2 364 → 3 468 Hz with revs) →
+  gain → master → compressor → destination.
+* **Backfire** is its own `backfire(strength)` path: filtered noise burst + low thump, triggered once on
+  lift-off above ~5 000 rpm and by a rate-limited overrun crackle (6 % per frame, cooling down 0.22–0.57 s).
+  Measured: 0 pops holding throttle, 1 on lift-off at 7 000 rpm, none during cooldown; 24 pops over 10 s of
+  closed-throttle overrun at 6 500 rpm. 62 sources are released by `stopEngine()` — no leaked oscillators.
+
+### 8.3 Free 360° camera
+
+The orbit maths lives in `orbit-cam.js` so it can be tested without a DOM: `orbitOffset()` spins the
+car→camera boom around world up (yaw, unclamped, full 360°) and tilts it about the camera's own right axis
+(pitch), so **distance to the car is preserved exactly** (8.9e-16 m drift over a full sweep). `headTurn()`
+applies the same rotation to the view direction in first-person mode. Gestures bound on the canvas:
+one-finger / mouse drag (yaw −= dx × 0.008, pitch += dy × 0.006), two-finger pinch, wheel (×0.09 per notch,
+`passive: false`), double-tap/double-click (< 320 ms) to snap back behind the car, and `C` resets the orbit
+when cycling camera modes (chase → far chase → first person).
+
+`camera-check.mjs` verifies the properties that matter: yaw 0/90/180/270° puts the camera behind, beside,
+in front of and on the other side of the car at identical radius; pitch tilts without collapsing the boom;
+zoom 0.5–2.8 scales it; drag up raises the camera and, in first person, looks up. It also caught a real bug:
+tilting down swung the boom **under the road** (camera y = −5.4 m), so the rig now floors the eye at
+`MIN_CAM_Y = 0.5 m` and pitch is clamped to −0.6…0.9 rad.
+
+---
+
+## 9. Verdict
 
 A surprisingly complete and well-engineered arcade racer — real netcode, a genuine drift model, a coherent
 economy and mobile controls — that was held back by three tuning bugs (checkpoint pacing, near-miss window,

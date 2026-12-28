@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { CAR_SPECS, CAR_ORDER, PAINTS, QUALITY, buildCar, carStats, upgradeCost, MAX_UPGRADE, disposeModel } from './cars.js';
+import { orbitOffset as orbitRotate, headTurn, clampOrbit, MIN_CAM_Y, ORBIT_LIMITS } from './orbit-cam.js';
 import { save, settings, persist, persistSettings, carColor, carUpgrades, addCoins, setPB, resetProgress, nextCar, fmtTime, isTouch, isMobile } from './save.js';
 import { initTextures, createSky, createMountains, createGround, CircuitTrack, EndlessHighway, LANES } from './track.js';
 import { Vehicle, collideCars } from './vehicle.js';
@@ -8,6 +9,9 @@ import { HUD, esc } from './hud.js';
 import { Input } from './input.js';
 import { AudioEngine } from './audio.js';
 import { Multiplayer } from './multiplayer.js';
+
+// camera orbit scratch objects (avoid per-frame allocation)
+const _off = new THREE.Vector3(), _axis = new THREE.Vector3(), _upY = new THREE.Vector3(0, 1, 0), _look = new THREE.Vector3();
 
 const $ = (id) => document.getElementById(id);
 const loadbar = (p) => { $('loadbar').style.width = `${p}%`; };
@@ -108,6 +112,8 @@ class Game {
     this.paused = false;
     this.worldActive = false;
     this.camMode = settings.camMode;
+    // free-look: drag to orbit the car 360° (mouse or touch), pinch/wheel to zoom
+    this.orbit = { yaw: 0, pitch: 0, zoom: 1, dragging: false, lx: 0, ly: 0, lastTap: 0 };
     this.shake = 0;
     this.camYaw = 0;
     this.time = 0;
@@ -134,6 +140,7 @@ class Game {
     this.input.handlers.camera = () => this.cycleCamera();
     this.input.handlers.pause = () => this.togglePause();
     this.input.handlers.reset = () => this.resetCar();
+    this.bindCameraOrbit();
     this.mp = new Multiplayer(this);
     this.bindUI();
   }
@@ -794,9 +801,76 @@ class Game {
   }
 
   /* ---------------- camera ---------------- */
+  /** Drag anywhere on the canvas to look around; works the same for mouse and touch. */
+  bindCameraOrbit() {
+    const canvas = this.renderer.domElement;
+    const o = this.orbit;
+    const pointers = new Map();
+    let pinchStart = 0, zoomStart = 1;
+    const span = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+    canvas.addEventListener('pointerdown', (e) => {
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      try { canvas.setPointerCapture(e.pointerId); } catch { /* not all browsers */ }
+      if (pointers.size === 2) {
+        const [a, b] = [...pointers.values()];
+        pinchStart = Math.max(1, span(a, b));
+        zoomStart = o.zoom;
+        o.dragging = false;
+      } else {
+        o.dragging = true;
+        o.lx = e.clientX;
+        o.ly = e.clientY;
+        const now = performance.now();
+        if (now - o.lastTap < 320) this.resetOrbit();
+        o.lastTap = now;
+      }
+    });
+    canvas.addEventListener('pointermove', (e) => {
+      if (!pointers.has(e.pointerId)) return;
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pointers.size === 2) {
+        const [a, b] = [...pointers.values()];
+        o.zoom = Math.max(ORBIT_LIMITS.zoomMin, Math.min(ORBIT_LIMITS.zoomMax, zoomStart * (pinchStart / Math.max(1, span(a, b)))));
+        return;
+      }
+      if (!o.dragging) return;
+      const dx = e.clientX - o.lx, dy = e.clientY - o.ly;
+      o.lx = e.clientX;
+      o.ly = e.clientY;
+      o.yaw -= dx * 0.008;
+      o.pitch += dy * 0.006;
+      clampOrbit(o);
+    });
+    const release = (e) => {
+      pointers.delete(e.pointerId);
+      if (pointers.size < 2) pinchStart = 0;
+      if (pointers.size === 0) o.dragging = false;
+    };
+    canvas.addEventListener('pointerup', release);
+    canvas.addEventListener('pointercancel', release);
+    canvas.addEventListener('lostpointercapture', release);
+    canvas.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      o.zoom = Math.max(ORBIT_LIMITS.zoomMin, Math.min(ORBIT_LIMITS.zoomMax, o.zoom * (1 + Math.sign(e.deltaY) * 0.09)));
+    }, { passive: false });
+    canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+  }
+  resetOrbit() {
+    const o = this.orbit;
+    const wasSet = o.yaw || o.pitch || o.zoom !== 1;
+    o.yaw = 0;
+    o.pitch = 0;
+    o.zoom = 1;
+    if (wasSet && this.worldActive) this.hud.toast('CAMERA RESET', 600);
+  }
+  /** Rotate a camera offset (car → camera) by the free-look angles and zoom. */
+  orbitOffset(off) {
+    return orbitRotate(off, this.orbit);
+  }
   cycleCamera() {
     if (!this.worldActive) return;
     this.camMode = (this.camMode + 1) % 3;
+    this.resetOrbit();
     this.hud.toast(['CHASE CAM', 'FAR CHASE CAM', 'FIRST PERSON'][this.camMode], 800);
   }
   updateCamera(dt) {
@@ -812,19 +886,34 @@ class Game {
       const f = [Math.sin(p.h), Math.cos(p.h)];
       const zf = b.cabF + 0.35;
       cam.position.set(p.x + f[0] * zf, b.beltY + 0.42, p.z + f[1] * zf);
-      cam.lookAt(p.x + f[0] * 30, b.beltY + 0.1, p.z + f[1] * 30);
+      _look.set(p.x + f[0] * 30, b.beltY + 0.1, p.z + f[1] * 30);
+      const o = this.orbit;
+      if (o.yaw || o.pitch) {
+        _look.sub(cam.position); // head turn inside the cockpit
+        headTurn(_look, o);
+        _look.add(cam.position);
+      }
+      cam.lookAt(_look);
       p.model.body.visible = true;
     } else {
       const far = this.camMode === 1;
       const dist = (far ? 9.5 : 6.3) * settings.camDist + kmh * 0.004;
       const hgt = (far ? 3.4 : 2.25) * settings.camHeight;
       const fy = [Math.sin(this.camYaw), Math.cos(this.camYaw)];
-      const tx = p.x - fy[0] * dist, tz = p.z - fy[1] * dist;
+      const carY = 1.0;
+      // offset from the car to the camera, then rotated by the free-look angles
+      _off.set(-fy[0] * dist, hgt - carY, -fy[1] * dist);
+      this.orbitOffset(_off);
+      const tx = p.x + _off.x, tz = p.z + _off.z;
+      // tilting down swings a long boom under the floor: keep the eye above the road
+      const ty = Math.max(MIN_CAM_Y, carY + _off.y);
       const k = dt > 0 ? 1 - Math.exp(-dt * 14) : 1;
       cam.position.x += (tx - cam.position.x) * k;
       cam.position.z += (tz - cam.position.z) * k;
-      cam.position.y += (hgt - cam.position.y) * k;
-      cam.lookAt(p.x + fy[0] * 4, 1.1 * Math.max(0.8, settings.camHeight * 0.8), p.z + fy[1] * 4);
+      cam.position.y += (ty - cam.position.y) * k;
+      const o = this.orbit;
+      if (o.yaw || o.pitch) cam.lookAt(p.x, carY + 0.15, p.z); // orbit keeps the car centred
+      else cam.lookAt(p.x + fy[0] * 4, 1.1 * Math.max(0.8, settings.camHeight * 0.8), p.z + fy[1] * 4);
     }
     if (this.shake > 0 && settings.motion) {
       cam.position.x += (Math.random() - 0.5) * this.shake * 0.5;
@@ -854,9 +943,11 @@ class Game {
   /* ---------------- showroom ---------------- */
   updateShowroom(dt) {
     this.showAngle += dt * 0.25;
-    const r = this.screen === 'garage' ? 7.6 : 8.4;
+    const o = this.orbit;
+    const r = (this.screen === 'garage' ? 7.6 : 8.4) * o.zoom;
+    const a = this.showAngle + o.yaw;
     const c = this.showCam;
-    c.position.set(Math.sin(this.showAngle) * r, 2.2, Math.cos(this.showAngle) * r);
+    c.position.set(Math.sin(a) * r, Math.max(MIN_CAM_Y, 2.2 + o.pitch * 4.5), Math.cos(a) * r);
     c.lookAt(0, 0.7, 0);
     const w = innerWidth, h = innerHeight;
     if (this.screen === 'menu' && w > h) c.setViewOffset(w, h, -w * 0.2, 0, w, h);
