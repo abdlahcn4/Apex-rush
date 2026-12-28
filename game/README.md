@@ -53,6 +53,15 @@ Windows firewall: allow Node.js on **Private networks** if phones cannot load th
 - **Checkpoint Challenge**: reach each checkpoint gate before the timer runs out.
 - **LAN Race**: real players. The server owns checkpoints, laps, positions, countdown and results.
 
+## Single-file build (no server)
+
+```bash
+npm run standalone      # -> ../apex-rush-standalone.html (~700 KB, opens from file://)
+```
+
+Everything (page, CSS, Three.js, game modules, track data) is inlined, so the solo modes, garage and
+saves work offline with a double-click. LAN multiplayer needs the server above.
+
 ## Architecture
 | File | Purpose |
 |---|---|
