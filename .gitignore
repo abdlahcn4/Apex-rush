@@ -1,0 +1,23 @@
+# dependencies
+node_modules/
+game/node_modules/
+
+# build output
+.next/
+game/.next/
+out/
+build/
+dist/
+
+# env / secrets
+.env
+.env.*
+!.env.example
+
+# logs & OS cruft
+*.log
+.DS_Store
+Thumbs.db
+
+# local scratch
+.tools/

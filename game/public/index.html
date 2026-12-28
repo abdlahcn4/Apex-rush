@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0f1a" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <title>Apex Rush — 3D LAN Racing</title>
+  <link rel="stylesheet" href="/style.css" />
+  <script type="importmap">{ "imports": { "three": "/vendor/three.module.js" } }</script>
+</head>
+<body>
+  <canvas id="game"></canvas>
+  <canvas id="fx"></canvas>
+
+  <!-- LOADING -->
+  <div id="loading" class="screen show">
+    <div class="brand"><h1>APEX<span>RUSH</span></h1><p>Loading engine…</p></div>
+    <div class="loadbar"><i id="loadbar"></i></div>
+    <p id="load-msg" class="hint" style="max-width: 460px; text-align: center"></p>
+    <script>
+      // If the module never executes (no import-map / very old browser) explain instead of hanging.
+      setTimeout(function () {
+        if (window.__apexBooted) return;
+        var m = document.getElementById('load-msg');
+        if (m) m.innerHTML = '<b style="color:#ff3b5c">This browser cannot run the game.</b><br>It needs ES module import maps and WebGL2 — Chrome/Edge 90+, Firefox 108+, Safari 16.4+ (iOS 16.4+).';
+      }, 7000);
+    </script>
+  </div>
+
+  <!-- MAIN MENU -->
+  <section id="scr-menu" class="screen">
+    <div class="menu-left">
+      <div class="brand"><h1>APEX<span>RUSH</span></h1><p>Sunset Highway Racing · LAN Edition</p></div>
+      <nav class="menu-list">
+        <button class="mbtn" data-go="sp"><b>SINGLE PLAYER</b><small>Free drive · Time trial · Traffic · Checkpoints · AI race</small></button>
+        <button class="mbtn" data-go="mp"><b>LAN MULTIPLAYER</b><small>Host on PC · Join from phones on the same Wi-Fi</small></button>
+        <button class="mbtn" data-go="garage"><b>GARAGE</b><small>Unlock cars · Upgrades · Paint</small></button>
+        <button class="mbtn" data-go="settings"><b>SETTINGS</b><small>Graphics · Camera · Audio · Controls</small></button>
+      </nav>
+    </div>
+    <div class="menu-footer">
+      <span class="chip coin">🪙 <b class="coins-val">0</b></span>
+      <span class="chip">👤 <b id="menu-player"></b></span>
+      <span class="chip">🚗 <b id="menu-car"></b></span>
+      <button class="chip btn-fs" data-fs>⛶ Fullscreen</button>
+    </div>
+  </section>
+
+  <!-- SINGLE PLAYER -->
+  <section id="scr-sp" class="screen">
+    <header class="bar"><button class="back" data-go="menu">‹ BACK</button><h2>SINGLE PLAYER</h2><span class="chip coin">🪙 <b class="coins-val">0</b></span></header>
+    <div class="sp-wrap">
+      <div class="mode-grid">
+        <button class="mode" data-mode="freedrive"><i>🛣️</i><b>FREE DRIVE</b><small>Endless sunset highway with light traffic. Cruise, drift, explore.</small><em id="pb-freedrive"></em></button>
+        <button class="mode" data-mode="timetrial"><i>⏱️</i><b>TIME TRIAL</b><small>3 laps of Sunset Ring. Beat your best lap and total time.</small><em id="pb-timetrial"></em></button>
+        <button class="mode" data-mode="airace"><i>🏁</i><b>AI RACE</b><small>Race 5 AI opponents on Sunset Ring. Podium = big coins.</small><em id="pb-airace"></em></button>
+        <button class="mode" data-mode="traffic"><i>🚦</i><b>TRAFFIC RACING</b><small>2 minutes of heavy traffic. Speed + near misses = score.</small><em id="pb-traffic"></em></button>
+        <button class="mode" data-mode="checkpoint"><i>🚩</i><b>CHECKPOINT CHALLENGE</b><small>Reach each checkpoint before the clock runs out.</small><em id="pb-checkpoint"></em></button>
+      </div>
+      <div class="panel records">
+        <h3>LAN SERVER LEADERBOARD</h3>
+        <div class="tabs" id="lb-tabs">
+          <button data-lb="timetrial" class="on">Time Trial</button>
+          <button data-lb="bestlap">Best Lap</button>
+          <button data-lb="traffic">Traffic</button>
+          <button data-lb="checkpoint">Checkpoint</button>
+        </div>
+        <ol id="lb-list" class="lb-list"></ol>
+      </div>
+    </div>
+  </section>
+
+  <!-- LAN MULTIPLAYER -->
+  <section id="scr-mp" class="screen">
+    <header class="bar"><button class="back" data-go="menu">‹ BACK</button><h2>LAN MULTIPLAYER</h2><span class="chip" id="mp-conn">● offline</span></header>
+    <div class="mp-wrap">
+      <div class="panel">
+        <label class="lbl">YOUR NAME</label>
+        <input id="mp-name" maxlength="16" autocomplete="off" />
+        <div class="tabs big" id="mp-tabs">
+          <button data-tab="host" class="on">HOST A ROOM</button>
+          <button data-tab="join">JOIN A ROOM</button>
+        </div>
+        <div id="tab-host" class="tabpane">
+          <div class="row2">
+            <div><label class="lbl">MAX PLAYERS</label><select id="host-max"></select></div>
+            <div><label class="lbl">LAPS</label><select id="host-laps"></select></div>
+          </div>
+          <button class="primary" id="btn-create">CREATE ROOM</button>
+          <p class="hint">The host PC runs the server. Share the room code and the address on the right.</p>
+        </div>
+        <div id="tab-join" class="tabpane" hidden>
+          <label class="lbl">ROOM CODE</label>
+          <input id="join-code" maxlength="6" placeholder="ABCD" autocomplete="off" autocapitalize="characters" class="code-input" />
+          <button class="primary" id="btn-join">JOIN RACE</button>
+        </div>
+        <button id="btn-rejoin" class="secondary" hidden></button>
+        <p id="mp-error" class="err"></p>
+      </div>
+      <div class="panel">
+        <h3>HOST ADDRESS (SAME WI-FI)</h3>
+        <div id="lan-urls" class="lan-urls">Detecting…</div>
+        <img id="lan-qr" class="qr" alt="QR code to join" />
+        <p class="hint">On your phone, open the address above (or scan the QR) in Chrome/Safari, tap <b>LAN MULTIPLAYER → JOIN</b> and enter the room code. If it doesn't load, allow Node.js through the PC firewall (private networks).</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- LOBBY -->
+  <section id="scr-lobby" class="screen">
+    <header class="bar"><button class="back" id="btn-leave">‹ LEAVE</button><h2>ROOM <span id="lobby-code" class="code">----</span></h2><span class="chip" id="lobby-count">0/0</span></header>
+    <div class="lobby-wrap">
+      <div class="panel">
+        <h3>PLAYERS</h3>
+        <ul id="lobby-players" class="plist"></ul>
+      </div>
+      <div class="panel">
+        <h3>YOUR CAR</h3>
+        <select id="lobby-car"></select>
+        <div id="lobby-colors" class="swatches"></div>
+        <div id="lobby-host-settings" class="row2">
+          <div><label class="lbl">LAPS</label><select id="lobby-laps"></select></div>
+          <div><label class="lbl">MAX PLAYERS</label><select id="lobby-max"></select></div>
+        </div>
+        <button class="secondary" id="btn-ready">READY</button>
+        <button class="primary" id="btn-start">START RACE</button>
+        <p id="lobby-msg" class="hint"></p>
+      </div>
+      <div class="panel lobby-join">
+        <h3>INVITE PLAYERS</h3>
+        <div id="lobby-urls" class="lan-urls"></div>
+        <img id="lobby-qr" class="qr" alt="QR code" />
+        <p class="hint">Code: <b id="lobby-code2" class="code"></b></p>
+      </div>
+    </div>
+  </section>
+
+  <!-- GARAGE -->
+  <section id="scr-garage" class="screen garage">
+    <header class="bar"><button class="back" data-go="menu">‹ BACK</button><h2>GARAGE</h2><span class="chip coin">🪙 <b class="coins-val">0</b></span></header>
+    <div class="garage-wrap">
+      <div class="car-list" id="car-list"></div>
+      <div class="garage-center">
+        <div class="g-title"><button class="arrow" id="g-prev">‹</button><div><b id="g-name"></b><small id="g-tag"></small></div><button class="arrow" id="g-next">›</button></div>
+      </div>
+      <div class="panel garage-side">
+        <div id="g-stats" class="stats"></div>
+        <h4>PAINT</h4>
+        <div id="g-colors" class="swatches"></div>
+        <label class="custom-color">Custom <input type="color" id="g-color-custom" /></label>
+        <h4>UPGRADES</h4>
+        <div id="g-upgrades" class="upgrades"></div>
+        <button class="primary" id="g-action">SELECT</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- SETTINGS -->
+  <section id="scr-settings" class="screen">
+    <header class="bar"><button class="back" id="settings-back">‹ BACK</button><h2>SETTINGS</h2><span></span></header>
+    <div class="settings-wrap panel">
+      <div class="set"><label>Player name</label><input id="s-name" maxlength="16" /></div>
+      <div class="set"><label>Graphics quality</label><div class="seg" id="s-quality"><button data-v="low">LOW</button><button data-v="medium">MEDIUM</button><button data-v="high">HIGH</button><button data-v="ultra">ULTRA</button></div></div>
+      <div class="set"><label>Default camera</label><div class="seg" id="s-cam"><button data-v="0">CHASE</button><button data-v="1">FAR CHASE</button><button data-v="2">FIRST PERSON</button></div></div>
+      <div class="set"><label>Camera distance <b id="s-camdist-v"></b></label><input type="range" id="s-camdist" min="0.6" max="1.8" step="0.05" /></div>
+      <div class="set"><label>Camera height <b id="s-camh-v"></b></label><input type="range" id="s-camh" min="0.5" max="2" step="0.05" /></div>
+      <div class="set"><label>Field of view <b id="s-fov-v"></b></label><input type="range" id="s-fov" min="55" max="90" step="1" /></div>
+      <div class="set"><label>Motion effects (speed lines, FOV boost, shake)</label><input type="checkbox" id="s-motion" class="tgl" /></div>
+      <div class="set"><label>Show FPS counter</label><input type="checkbox" id="s-fps" class="tgl" /></div>
+      <div class="set"><label>Master volume <b id="s-vol-v"></b></label><input type="range" id="s-vol" min="0" max="1" step="0.05" /></div>
+      <div class="set"><label>Engine volume <b id="s-evol-v"></b></label><input type="range" id="s-evol" min="0" max="1" step="0.05" /></div>
+      <div class="set"><label>AI difficulty (AI Race)</label><div class="seg" id="s-ai"><button data-v="easy">EASY</button><button data-v="normal">NORMAL</button><button data-v="hard">HARD</button></div></div>
+      <div class="set"><label>Touch steering</label><div class="seg" id="s-steer"><button data-v="buttons">BUTTONS</button><button data-v="wheel">WHEEL</button></div></div>
+      <div class="set"><label>Touch controls</label><div class="seg" id="s-touch"><button data-v="auto">AUTO</button><button data-v="on">ALWAYS</button><button data-v="off">OFF</button></div></div>
+      <div class="set"><label>Progress</label><button class="danger" id="s-reset">RESET PROGRESS</button></div>
+      <p class="hint">PC: W/A/S/D or arrows · SPACE handbrake · C camera · R reset car · ESC pause.</p>
+    </div>
+  </section>
+
+  <!-- HUD -->
+  <div id="hud" hidden>
+    <div id="hud-board" class="board"></div>
+    <div id="hud-top">
+      <div class="hbox" id="hud-pos-box"><small>POS</small><b id="hud-pos">-</b></div>
+      <div class="hbox" id="hud-lap-box"><small id="hud-lap-l">LAP</small><b id="hud-lap">-</b></div>
+      <div class="hbox"><small id="hud-time-l">TIME</small><b id="hud-time">0:00.0</b></div>
+      <div class="hbox" id="hud-extra-box"><small id="hud-extra-l"></small><b id="hud-extra"></b></div>
+    </div>
+    <canvas id="minimap" width="200" height="200"></canvas>
+    <div id="speedo">
+      <canvas id="speedo-c" width="220" height="220"></canvas>
+      <div class="spd"><b id="spd">0</b><small>KM/H</small></div>
+      <div id="gear">N</div>
+    </div>
+    <div id="countdown"></div>
+    <div id="toast"></div>
+    <div id="bigmsg"></div>
+    <div id="fps"></div>
+    <div id="net-status"></div>
+    <div class="hud-btns">
+      <button id="btn-cam" class="hud-btn">🎥</button>
+      <button id="btn-pause" class="hud-btn">❚❚</button>
+    </div>
+  </div>
+
+  <!-- TOUCH CONTROLS -->
+  <div id="touch" hidden>
+    <div class="t-left">
+      <div id="t-buttons">
+        <button id="t-left" class="tbtn">◀</button>
+        <button id="t-right" class="tbtn">▶</button>
+      </div>
+      <div id="t-wheel" hidden><div class="wheel"><i></i></div></div>
+    </div>
+    <div class="t-right">
+      <button id="t-hand" class="tbtn small">HAND<br />BRAKE</button>
+      <button id="t-brake" class="tbtn pedal brake">BRAKE</button>
+      <button id="t-gas" class="tbtn pedal gas">GAS</button>
+    </div>
+  </div>
+
+  <!-- PAUSE -->
+  <div id="pause" class="overlay" hidden>
+    <div class="panel dialog">
+      <h2>PAUSED</h2>
+      <p id="pause-note" class="hint"></p>
+      <button class="primary" id="p-resume">RESUME</button>
+      <button class="secondary" id="p-restart">RESTART</button>
+      <button class="secondary" id="p-settings">SETTINGS</button>
+      <button class="danger" id="p-quit">QUIT TO MENU</button>
+    </div>
+  </div>
+
+  <!-- RESULTS -->
+  <div id="results" class="overlay" hidden>
+    <div class="panel dialog wide">
+      <h2 id="r-title">RESULTS</h2>
+      <div id="r-body"></div>
+      <div id="r-coins" class="r-coins"></div>
+      <div class="r-btns">
+        <button class="primary" id="r-retry">RACE AGAIN</button>
+        <button class="secondary" id="r-menu">MENU</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="rotate" hidden><div>📱↻<br />Rotate your phone to <b>landscape</b></div></div>
+  <div id="confirm" class="overlay" hidden><div class="panel dialog"><p id="confirm-text"></p><button class="danger" id="confirm-yes">YES</button><button class="secondary" id="confirm-no">CANCEL</button></div></div>
+
+  <script src="/vendor/socket.io.min.js"></script>
+  <script type="module" src="/js/game.js"></script>
+</body>
+</html>

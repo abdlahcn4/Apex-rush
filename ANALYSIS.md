@@ -1,0 +1,227 @@
+# Apex Rush — Game & Code Analysis
+
+**Repository:** `abdlahcn4/Apex-rush` · branch `arena/6cce7b0a-apex-rush`
+**Source:** the 2.4 MB `multiplayer-3d-racing-game.zip` at the repo root, extracted to `game/` so it is readable, buildable and testable.
+
+> **Status: analysed, then fixed.** Every P0 and P1 defect in the first pass has been repaired in this
+> branch, plus the cheap P2s. §3 records what was wrong *and* what it is now; §4 lists what deliberately
+> remains open. Nothing below is a proposal — the "after" column is measured from the current code.
+
+---
+
+## 0. Verification
+
+| Check | Before | Now |
+|---|---|---|
+| `npm run build` | ✅ | ✅ 4.1 s, 5 routes |
+| `npm run typecheck` | ✅ | ✅ |
+| `npm run lint` | ❌ 8 errors (vendored Three.js) | ✅ clean |
+| `GET /api/health` (no DB) | **500** | ✅ `200 {ok:true, database:"not-configured"}` |
+| `GET /api/scores` (no DB) | `{rows:[],offline:true}` + broken UI text | ✅ `200 …offline:true, reason:"no-database"`, UI explains it |
+| `POST /api/scores` (no DB) | 500 | ✅ 503 + `offline:true`, rate-limited 30/min/IP |
+| Multiplayer end-to-end | lobby → GO ✅ | ✅ + a scripted client drove all 15 server-validated checkpoints, got `race:finish {time:4818,pos:1}` |
+| Balance / physics / disposal | measured by harness | ✅ same harness, now also asserts disposal safety |
+
+No browser binary exists in this sandbox (no root, no apt), so the 3D view is verified **live in the
+preview**; everything logic-level is verified by the harness in `tools/headless-sim/`, which imports the
+game's real modules (`track.js`, `vehicle.js`, `ai.js`, `cars.js`) in Node.
+
+---
+
+## 1. What the game is
+
+A single-page Three.js arcade racer (vanilla ES modules, no bundler) inside a Next.js shell whose real job
+is serving `public/` and hosting a Socket.IO LAN server on the same port.
+
+Modes: Free Drive (endless procedural highway), Time Trial (3 laps), AI Race (5 bots, 3 difficulties),
+Traffic Racing (120 s score attack), Checkpoint Challenge (gate chase), LAN Race (≤16 players,
+server-authoritative). Extras: 6 procedural cars × 3 upgrade tracks × 5 levels, 12 paints + custom colour,
+coin economy with localStorage saves, 4 graphics presets, 3 cameras, procedural WebAudio, touch controls
+(buttons or wheel), rotate warning, fullscreen, QR invites, reconnect-with-progress.
+
+| Metric | Value |
+|---|---|
+| Client code (no vendored libs) | ~4.3 k lines JS/CSS, 10 files |
+| Server | ~660 lines TS |
+| First load | 2.34 MB raw / ~450 KB gzip (2.1 MB is Three.js) |
+| Sunset Ring | 3 053 m, 15 checkpoints, uniform 2.00 m samples |
+| AI reference lap (perfect bot) | 45.1 s · 251 km/h · zero wall contacts |
+
+---
+
+## 2. Architecture — what was already good
+
+* **Clean seams.** `track.js` (geometry + spatial queries), `vehicle.js` (physics), `ai.js` (bots +
+  traffic), `hud.js` (canvas HUD), `save.js` (persistence), `multiplayer.js` (net); `game.js` orchestrates.
+* **Track as a parametrised curve.** One Catmull-Rom spline resampled to arc-length carries
+  tangent/normal/distance; projection, wall clamping, grid slots, AI steering, minimap and gantries all come
+  from `project()`/`pointAt()`. `EndlessHighway` implements the same interface analytically, so physics,
+  traffic and HUD are shared by both worlds unchanged.
+* **Arcade drift model that drifts.** Heading integrates first, then velocity is re-decomposed in the new
+  frame — the leftover lateral component is the slide, damped by grip; the handbrake drops grip 7.5 → 1.1.
+* **Real LAN netcode.** 20 Hz volatile snapshots, 100 ms interpolation with extrapolation, reconnect keys,
+  host migration, disconnect grace (20 s lobby / 60 s race), server-side checkpoint validation with
+  teleport rejection, finish-order standings, 30 s DNF timeout.
+* **Defensive details:** `esc()` on all player-facing strings, server-side sanitisation, `volatile`
+  telemetry, `loop.unref()`, audio unlocked on first gesture, auto-pause on tab blur.
+
+---
+
+## 3. Defects found and fixed
+
+### 3.1 Checkpoint Challenge self-terminated — **FIXED**
+
+Gate spacing grew +100 m per gate while the bonus *shrank* 0.8 s per gate, so the required average speed
+passed every car's top speed within a few gates.
+
+| | Before | Now |
+|---|---|---|
+| Rule | `bonus = max(14, 26 − 0.8·cps)`, `spacing += 1500 + 100·cps` | `bonus = gap / cpTarget()`, bank capped at 45 s |
+| Target pace | implicit, unreachable | starts at **70 % of the car's top speed**, +3 % per gate, no ceiling |
+| Stock car, casual | ~1–2 gates | **5 gates / 7.7 km / 2.6 min** |
+| Stock car, good | unreachable | **12 gates / 18.6 km / 5.2 min** |
+| Stock car, expert | unreachable | **16 gates / 25.7 km / 6.4 min** |
+| Phantom maxed, expert | unreachable | **20 gates / 32.9 km / 5.2 min** |
+
+A run now ends when you can no longer hold the pace — not because the schedule outran the car. Upgrades
+buy more gates without buying immortality. The HUD shows the live **target pace (km/h)** so the ramp is
+legible. Tunables: `cpTarget()` and `CP_FIRST_GAP` in `game.js`.
+
+### 3.2 AI could not win — **FIXED**
+
+The AI was capped by a hard-coded 15.5 m/s² grip budget (`vmax = √(15.5/k)`) while the player had no lateral
+limit at all, so it braked for corners the player takes flat out.
+
+* New shared model: `turningLimit(k, handling)` in `ai.js` inverts the *player's own* turning curve
+  (`yaw = handling·2.15/(1+v/40)`, i.e. `R(v) = v(1+v/40)/(2.15·handling)`) and the AI uses a profile
+  fraction of it.
+* Three profiles, selectable in **Settings → AI difficulty**, with lap times measured by the harness:
+
+| Difficulty | AI laps (slowest/fastest car) | vs perfect-player 45.1 s |
+|---|---|---|
+| Easy | 56.0 / 53.2 s | comfortably beatable |
+| Normal | 51.9 / 49.2 s | wheel-to-wheel |
+| Hard | 49.3 / 46.8 s | near-perfect required |
+
+Rubber-banding (`rubber`) is now a per-profile factor instead of a fixed 7 % nudge. Tunables:
+`AI_PROFILES` in `ai.js`; settings key `aiDifficulty`.
+
+### 3.3 Near misses paid for the wrong line — **FIXED**
+
+Threshold was 3.7 m against 4.5 m lane spacing, so a clean adjacent-lane pass scored **nothing** — only
+straddling the lane line did.
+
+Now: threshold **5.2 m** (adjacent lane counts) and the payout scales with how tight the pass is:
+
+| Pass | Old | New (combo 1) |
+|---|---|---|
+| Adjacent lane centre (4.5 m) | 0 | 60 pts |
+| Half a lane off (3.4 m) | 0 | 98 pts |
+| Straddling the line (2.25 m) | 150 | 161 pts |
+| Brushing the mirror (1.2 m) | 150 | 168 pts |
+
+Tunable: `NEAR_MISS_GAP` / `closeness` in `game.js`.
+
+### 3.4 Leaderboard was a hard 500 without Postgres — **FIXED**
+
+`src/db/index.ts` threw at import time when `DATABASE_URL` was unset, taking `/api/health` and the scores
+API down. It is now lazy (`getDb()` returns `null`), the API degrades honestly, the UI says
+*"No database configured — set DATABASE_URL… Everything else works"*, the client stops posting when it
+knows the DB is absent, and POSTs are rate-limited (30/min/IP).
+
+### 3.5 `npm run lint` was a broken gate — **FIXED**
+
+8 × `react-hooks/rules-of-hooks` errors from the vendored Three.js bundle. `public/vendor/**` is now
+ignored and the stale `eslint-disable` in `realtime.ts` was removed → `eslint .` is clean.
+
+### 3.6 Silent black screen on unsupported browsers — **FIXED**
+
+`new WebGLRenderer()` was unguarded inside the module, so any failure left the loader frozen at 70 %.
+Now: `hasWebGL2()` pre-flight, `fatalBoot()` renders a real explanation into the loading screen, the whole
+boot is in a try/catch, and `index.html` carries a 7 s classic-script watchdog that explains the
+ES-module-import-map requirement if the module never executes at all (iOS < 16.4, old Firefox).
+
+### 3.7 GPU memory leaked on every race — **FIXED**
+
+Cars, AI, traffic, checkpoint gantries and smoke sprites were `scene.remove()`d but never disposed, so each
+race orphaned ~40 GPU buffers per car plus textures.
+
+Added `disposeModel()` (per-car geometry + per-car materials only; shared rims/glass/traffic-colour
+materials and the cached traffic geometries are marked `userData.shared` and survive), `Vehicle.dispose()`,
+`AIRacer.dispose()`, traffic and remote-car disposal, gate disposal, smoke texture disposal, and showroom
+disposal on car change. The harness asserts it: 57 per-car geometries freed, paint freed exactly once,
+shared tyre material untouched, a second car still intact.
+
+### 3.8 Smaller fixes
+
+| Fix | Where |
+|---|---|
+| Time-trial "best lap" row highlighted the wrong lap (compared against a NaN-ish `Math.min` window) | `game.js` updateCircuitSP |
+| Touch steering/touch-controls changes only applied after the next race | `applyTouchVisibility()` now called from the settings handler and guarded when no world is live |
+| Checkpoint gantry geometry never freed when the gate moved | new `disposeGate()` |
+| `npm run dev` rejected hosted/preview origins (only RFC-1918 was allowed) | `next.config.ts` `allowedDevOrigins` |
+| `package.json` still named `nextjs-postgresql-template`; unused `dotenv` and `socket.io-client` deps | `package.json` → `apex-rush` |
+| Root README described none of the real setup (the good docs were trapped inside the zip) | rewritten `README.md`; added `.gitignore` |
+
+---
+
+## 4. Still open (deliberately)
+
+**O1 — The circuit has no braking zones (design).** Tightest corner ≈100 m radius; at 250 km/h the car turns
+in 88 m, so full throttle is optimal everywhere (verified: 45.1 s laps, zero wall contacts). Handling and
+brake upgrades therefore don't affect Time Trial / AI pace, and the handbrake is decoration. Fixing this
+means either tightening two corners to ≈60 m or reducing low-speed steering authority — a real design
+change that needs play-testing and a trackdata edit, so it is left as the next deliberate step.
+
+**O2 — Contact always punishes the player.** Every collision is resolved with `massB = Infinity`, so AI,
+traffic and remote players are immovable and only you get deflected. In multiplayer both clients do this,
+so each player sees themselves bounced off a ghost. A proper fix needs shared mass and (for MP) server
+adjudication.
+
+**O3 — Multiplayer is trust-based.** The server enforces checkpoint order and rejects >130 m/s jumps, but
+positions and finish times are client-reported, `ping:rtt` accepts any number, and `room:join` is unthrottled
+(4-letter codes). Fine for a LAN party, not for the open internet. `/api/scores` now has a naive IP rate
+limit but still no auth.
+
+**O4 — Accessibility.** `user-scalable=no`, icon-only buttons without `aria-label`, colour-only state
+(`.me` / `.off`), canvas HUD not exposed to screen readers, no gamepad support.
+
+**O5 — Licensing.** No license file; the archived README says *all rights reserved*. Owner's call.
+
+---
+
+## 5. Performance notes
+
+* First load is 2.34 MB raw / ~450 KB gzip, ~90 % Three.js. Gzip is on ✅ but `Cache-Control: max-age=0` —
+  content-hashed `/vendor/*` filenames with `immutable` would make repeat loads nearly free.
+* The speed-line canvas clears a 0.75× viewport **every frame** even below the 130 km/h trigger
+  (`hud.js:146`); an early return before `clearRect` saves a full-screen fill on phones.
+* Quality presets scale the expensive things coherently (shadow map 512→2048, pixel ratio 0.8→2, fog range,
+  trees 450→2 300, instance shadows only at ultra).
+* Physics substeps cap at 4 × `dt ≤ 50 ms`, so below ~20 fps the sim slows rather than exploding — correct,
+  worth documenting for low-end phones.
+
+---
+
+## 6. Reproducing everything
+
+```bash
+unzip -q multiplayer-3d-racing-game.zip -d game && cd game
+npm install && npm run build && node server.js     # http://localhost:3000
+
+# no browser needed — re-measure every number in this document:
+cd .. && node tools/headless-sim/sim.mjs
+```
+
+The harness prints track geometry, per-difficulty AI laps, player pace, checkpoint survivability per skill
+level and per car, near-miss payouts, coin income, collision sanity and disposal safety.
+
+---
+
+## 7. Verdict
+
+A surprisingly complete and well-engineered arcade racer — real netcode, a genuine drift model, a coherent
+economy and mobile controls — that was held back by three tuning bugs (checkpoint pacing, near-miss window,
+AI grip) and a handful of integration misses. Those are fixed and measured; what remains is one real design
+question (the circuit has no braking zones) and the usual hardening around trust, accessibility and
+licensing.
