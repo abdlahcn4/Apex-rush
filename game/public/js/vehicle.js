@@ -173,6 +173,7 @@ export class Vehicle {
     m.body.rotation.z = this.roll;
     m.body.position.y = Math.sin(performance.now() * 0.02 + this.x) * 0.004 * Math.min(1, Math.abs(vF) / 20);
     m.tail.emissiveIntensity = brake > 0 ? 3.2 : 0.9;
+    if (m.glow) m.glow.tail.opacity = brake > 0 ? 1 : 0.45; // emission bloom follows the brakes
   }
 }
 

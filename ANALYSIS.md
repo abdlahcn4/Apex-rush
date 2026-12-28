@@ -287,6 +287,7 @@ npm install && npm run build && node server.js     # http://localhost:3000
 cd .. && node tools/headless-sim/sim.mjs
 node tools/headless-sim/drawcalls.mjs      # §5.1 draw calls / instancing
 node tools/headless-sim/subdiv-check.mjs   # §5.2 subdivision surface (watertight, smoothness, cost)
+node tools/headless-sim/render-audit.mjs   # §7 the twelve-point graphics checklist
 ```
 
 The harness prints track geometry, per-difficulty AI laps, player pace, checkpoint survivability per skill
@@ -294,7 +295,33 @@ level and per car, near-miss payouts, coin income, collision sanity and disposal
 
 ---
 
-## 7. Verdict
+## 7. Graphics checklist (twelve rendering techniques)
+
+Checked by `node tools/headless-sim/render-audit.mjs`, which builds the real scenes and materials. Items that
+need a live GPU are marked *(runtime)* and were checked in source + the running preview.
+
+| # | Technique | Status | Evidence |
+|---|---|---|---|
+| 1 | Instancing | ✅ | Scenery is instanced (`InstancedMesh` trees/lamps/buildings: a whole circuit is 14 draw calls for 4 898 objects), the traffic fleet is instanced per (type, part) and car panels are batched per material — worst case **731 → 231 draw calls** (§5.1). |
+| 2 | Subdivision surface | ✅ | Loop subdivision on the car shell + glasshouse at the ultra preset: facet angle 9.0° → 5.2°, watertight, bounds pinned (§5.2). |
+| 3 | Bevel | ✅ *(extended)* | Car shell is extruded with `bevelSize 0.08 / bevelSegments 4`; **new this pass**: `bevelBox()` chamfers the gantry posts and beam, so structure edges catch a specular streak (checkpoint gate 40 → 424 tris at high+, 5 meshes either way). |
+| 4 | PBR materials | ✅ | 76 of 96 material slots are `MeshStandardMaterial`/`MeshPhysicalMaterial` with metalness/roughness, lit by the environment map. Non-PBR is deliberate: `MeshLambertMaterial` foliage (cheap, no specular wanted) and unlit banners/checker/glare. |
+| 5 | Clear coat | ✅ | Car paint is `MeshPhysicalMaterial` with `clearcoat: 1`, `clearcoatRoughness: 0.06`, metalness 0.55 at high+ (falls back to `MeshStandardMaterial` below). |
+| 6 | Ray tracing | ❌ | Not feasible: WebGL2 has no hardware ray tracing and a path-traced fallback cannot hold 60 fps on the phones this targets. Substitutes already in place: PMREM environment reflections, blob contact shadows, one shadow map with PCF. |
+| 7 | Rig | ✅ | `root → body(tilt) + 4 wheel pivots(steer) → spin(roll) → tyre/rim/hub`; 2 steered, 4 spin joints. Remote/AI cars reuse the same rig. |
+| 8 | Suspension | ✅ | Spring-damped pitch/roll of the body in body space (wheels stay planted): peak roll 0.011 rad, peak pitch 0.057 rad, decays to 1 % of peak after 5 s of coasting. |
+| 9 | HDRI | ✅ *(runtime)* | The procedural sunset sky is rendered into a **PMREM cube map at boot** and assigned to `scene.environment` for both the world and the showroom, so every PBR material reflects the sky it sits in. |
+| 10 | Emission | ✅ *(extended)* | 78 emissive material slots (headlights 2.2, tail lights 0.9→3.2 on braking, street lamps, lit windows) **plus 10 additive glare cards** added this pass: 2 per car and 2 instanced pairs for the whole traffic fleet. Brake flare now drives both the tail emissive and the glare opacity. |
+| 11 | Motion blur | ❌ | No post chain in the game, and a velocity-buffer + full-screen pass is a poor trade on mobile. The speed cues are the HUD speed-line overlay, camera shake and FOV kick. |
+| 12 | Tone mapping | ✅ *(runtime)* | ACES filmic tone mapping, sRGB output colour space, exposure 1.0, PCF shadows. |
+
+Cost of the two additions this pass: **+12 draw calls** for six cars and **+8** for the whole traffic fleet
+(231 worst case, up from 211), +0.4 % triangles. Everything else on the list was already in the game; two
+items (6, 11) are deliberately not implemented and are documented as such rather than faked.
+
+---
+
+## 8. Verdict
 
 A surprisingly complete and well-engineered arcade racer — real netcode, a genuine drift model, a coherent
 economy and mobile controls — that was held back by three tuning bugs (checkpoint pacing, near-miss window,

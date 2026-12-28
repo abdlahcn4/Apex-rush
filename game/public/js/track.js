@@ -307,15 +307,46 @@ function buildBuildings(list, q) {
   return mesh;
 }
 
+/** Rounded rectangle, used to extrude a bevelled box. */
+function roundedRect(w, h, r) {
+  const x = -w / 2, y = -h / 2;
+  const s = new THREE.Shape();
+  s.moveTo(x + r, y);
+  s.lineTo(x + w - r, y);
+  s.quadraticCurveTo(x + w, y, x + w, y + r);
+  s.lineTo(x + w, y + h - r);
+  s.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  s.lineTo(x + r, y + h);
+  s.quadraticCurveTo(x, y + h, x, y + h - r);
+  s.lineTo(x, y + r);
+  s.quadraticCurveTo(x, y, x + r, y);
+  return s;
+}
+
+/**
+ * Bevelled box: the chamfered edges catch a specular streak from the low sun, which
+ * is what separates a structure from a flat-shaded placeholder. Structures are built
+ * per gate (not instanced), so the extra triangles are affordable.
+ */
+function bevelBox(w, h, d, bevel = 0.05) {
+  const g = new THREE.ExtrudeGeometry(roundedRect(w, h, bevel), {
+    depth: Math.max(0.01, d - bevel * 2), bevelEnabled: true,
+    bevelThickness: bevel, bevelSize: bevel * 0.8, bevelSegments: 2, curveSegments: 2,
+  });
+  g.translate(0, 0, -(d - bevel * 2) / 2);
+  return g;
+}
+
 function gantry(s, label = 'banner', q) {
   const Mt = materials();
   const g = new THREE.Group();
+  const box = (w, h, d) => new THREE.Mesh(q >= 2 ? bevelBox(w, h, d) : new THREE.BoxGeometry(w, h, d), Mt.gantry);
   for (const side of [-1, 1]) {
-    const p = new THREE.Mesh(new THREE.BoxGeometry(0.8, 8, 0.8), Mt.gantry);
+    const p = box(0.8, 8, 0.8);
     p.position.set(side * (WALL + 1.2), 4, 0);
     g.add(p);
   }
-  const beam = new THREE.Mesh(new THREE.BoxGeometry(2 * WALL + 3.2, 1.6, 0.5), Mt.gantry);
+  const beam = box(2 * WALL + 3.2, 1.6, 0.5);
   beam.position.y = 7.6;
   g.add(beam);
   const ban = new THREE.Mesh(new THREE.PlaneGeometry(2 * WALL, 1.6), label === 'cp' ? Mt.cpBanner : Mt.banner);

@@ -75,6 +75,38 @@ function blobTexture() {
   blobTex = new THREE.CanvasTexture(c);
   return blobTex;
 }
+let glowTex = null;
+function glowTexture() {
+  if (glowTex) return glowTex;
+  const c = document.createElement('canvas');
+  c.width = c.height = 64;
+  const g = c.getContext('2d');
+  const gr = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+  gr.addColorStop(0, 'rgba(255,255,255,1)');
+  gr.addColorStop(0.35, 'rgba(255,244,220,0.5)');
+  gr.addColorStop(1, 'rgba(255,226,180,0)');
+  g.fillStyle = gr;
+  g.fillRect(0, 0, 64, 64);
+  glowTex = new THREE.CanvasTexture(c);
+  glowTex.colorSpace = THREE.SRGBColorSpace;
+  return glowTex;
+}
+
+/**
+ * Emission as light bloom instead of just a bright material: an additive card that
+ * reads as lamp glare. The renderer is ACES-tone-mapped with no post chain, so a
+ * bloom pass is off the table; an additive quad gives the same read for one draw call.
+ */
+export function glowMaterial(color, opacity = 1) {
+  const m = new THREE.MeshBasicMaterial({
+    map: glowTexture(), color, transparent: true, opacity,
+    blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
+  });
+  return m; // not shared by default: disposeModel() must free per-car glare cards
+}
+const glowPlane = new THREE.PlaneGeometry(1, 1);
+glowPlane.userData.shared = true;
+
 export function makeBlobShadow(w, l) {
   const m = new THREE.Mesh(new THREE.PlaneGeometry(w, l), new THREE.MeshBasicMaterial({ map: blobTexture(), transparent: true, depthWrite: false }));
   m.rotation.x = -Math.PI / 2;
@@ -325,16 +357,32 @@ export function buildCar(id, color, q = 2) {
     root.add(w.pivot);
     wheels.push(w);
   }
+  // lamp glare (emission bloom substitute): one card per end, merged with the body below
+  const glowHead = glowMaterial(0xfff2d8, 0.9);
+  const glowTail = glowMaterial(0xff3a2a, 0.55);
+  const gh = new THREE.Mesh(glowPlane, glowHead);
+  gh.position.set(0, b.noseY + 0.02, hl + 0.07);
+  gh.scale.set(W * 1.02, 0.6, 1);
+  const gt = new THREE.Mesh(glowPlane, glowTail);
+  gt.position.set(0, b.tailY - 0.2, -hl - 0.16);
+  gt.scale.set(W * 0.92, 0.46, 1);
+  body.add(gh, gt);
+  const glowMeshes = new Set([gh, gt]);
+
   const shadow = makeBlobShadow(W * 1.35, b.L * 1.15);
   root.add(shadow);
 
   root.traverse((o) => {
-    if (o.isMesh && o !== shadow) {
+    if (o.isMesh && o !== shadow && !glowMeshes.has(o)) {
       o.castShadow = q >= 2;
       o.receiveShadow = false;
     }
   });
-  return { root, body, wheels, paint, tail, spec, wr, setColor: (c) => paint.color.set(c) };
+  return {
+    root, body, wheels, paint, tail, spec, wr,
+    glow: { head: glowHead, tail: glowTail },
+    setColor: (c) => paint.color.set(c),
+  };
 }
 
 /* ---------------- traffic vehicles ---------------- */
@@ -384,6 +432,16 @@ function trafficGeos(type) {
 const shadowPlane = new THREE.PlaneGeometry(1, 1);
 shadowPlane.userData.shared = true;
 
+let trafficGlowMats = null;
+function trafficGlow() {
+  if (!trafficGlowMats) {
+    trafficGlowMats = { head: glowMaterial(0xfff2d8, 0.55), tail: glowMaterial(0xff3a2a, 0.4) };
+    // one pair of materials serves every traffic instance, so it must outlive disposal
+    for (const m of Object.values(trafficGlowMats)) m.userData.shared = true;
+  }
+  return trafficGlowMats;
+}
+
 function trafficPart(geo, mat, pos, { rotX = 0, scale = null, colored = false, renderOrder = 0 } = {}) {
   const m = new THREE.Matrix4();
   m.compose(
@@ -427,6 +485,11 @@ export function trafficLayout(type) {
       parts.push(trafficPart(G.wheel, M.tire, [sx * (t.W / 2 - 0.12), wr, z]));
     }
   }
+  // lamp glare, shared by every instance: +2 draw calls for the entire fleet
+  const glow = trafficGlow();
+  parts.push(trafficPart(shadowPlane, glow.head, [0, wr + 0.45, hz + 0.1], { scale: [t.W * 0.9, 0.5, 1], renderOrder: 2 }));
+  parts.push(trafficPart(shadowPlane, glow.tail, [0, wr + 0.5, -hz - 0.1], { scale: [t.W * 0.9, 0.42, 1], renderOrder: 2 }));
+
   // contact shadow, same footprint/height as makeBlobShadow()
   parts.push(trafficPart(shadowPlane, M.shadow, [0, 0.04, 0], {
     rotX: -Math.PI / 2, scale: [t.W * 1.3, t.L * 1.1, 1], renderOrder: 1,
