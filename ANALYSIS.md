@@ -21,6 +21,8 @@
 | `POST /api/scores` (no DB) | 500 | ✅ 503 + `offline:true`, rate-limited 30/min/IP |
 | Multiplayer end-to-end | lobby → GO ✅ | ✅ + a scripted client drove all 15 server-validated checkpoints, got `race:finish {time:4818,pos:1}` |
 | Balance / physics / disposal | measured by harness | ✅ same harness, now also asserts disposal safety |
+| Draw calls / instancing | 731 (worst case) | ✅ 211 — see §5.1 |
+| Subdivision surface (ultra) | n/a | ✅ watertight, −45 % facet angle, 0.0 mm drift — see §5.2 |
 
 No browser binary exists in this sandbox (no root, no apt), so the 3D view is verified **live in the
 preview**; everything logic-level is verified by the harness in `tools/headless-sim/`, which imports the
@@ -226,7 +228,43 @@ Two structural checks guard the change: triangle counts are **identical** before
 and `instanceMatrix × inverse(partMatrix)` reconstructs each car's transform to within `3e-5 m` (float32
 storage) — i.e. the cars are drawn exactly where the old per-mesh code put them.
 
-### 5.2 Other
+### 5.2 Subdivision surfaces — car bodywork at the ultra preset
+
+Subdivision is a *quality* technique, and this game's expensive geometry is instanced: subdividing an
+instanced mesh multiplies its triangle cost by the instance count (2 300 trees, 33 traffic cars). The one
+place where the cost is affordable **and** the surfaces are actually faceted is the car bodywork — the
+shell and glasshouse are extruded 2D profiles with a bevel, six cars maximum, and they are what you look at.
+
+`public/js/subdiv.js` implements a **Loop subdivision surface** with the boundary rules, plus two steps the
+naive version gets wrong on this geometry:
+
+* **Welding** — `ExtrudeGeometry` is non-indexed and duplicates every vertex along each seam; subdividing
+  before welding tears the surface apart at the seams, so topology is recovered first.
+* **Hole stitching** — the extrusion is not watertight at the concave wheel-arch notch (14–16 open edges on
+  most cars, hidden under the wheel). Boundary rules would make those holes *grow* with every level, so the
+  loops are fan-triangulated shut, winding matched to the neighbouring face.
+* **Bounds pinning** — Loop contracts toward the convex hull (26–29 mm on a car), which would leave the
+  lamps, mirrors and glass floating off the shell, so the limit surface is rescaled onto the original bounds.
+
+Measured by `node tools/headless-sim/subdiv-check.mjs` (all six models, q3 profile):
+
+| | before | after (level 1) |
+|---|---|---|
+| Mean dihedral angle between adjacent faces | 8.4–9.1° | **4.5–5.3°** (−45 %) |
+| Edges sharper than 30° | 1.95 % | **1.31 %** |
+| Open (unstitched) edges | 10–16 | **0** (watertight) |
+| Faces per shell | 2 104–2 116 | 8 464 |
+| Bounding-box drift | — | **0.0 mm** (pinned) |
+| Triangles per car | 4.1 k | 11 k |
+| Worst-case scene tris (world + 33 traffic + 6 cars) | 203 k | 245 k |
+| One-off build cost | 11 ms/car | 24 ms/car |
+
+Draw calls are unchanged by this (25 per car, 211 worst case) — it trades triangles for a smoother surface,
+which is why it is gated to `quality: ultra` (`SUBDIV_QUALITY = 3` in `cars.js`). At *high* and below the
+shell is exactly as it was. Traffic cars, trees and buildings are deliberately **not** subdivided: they are
+instanced, so their refined geometry would be paid for once per instance.
+
+### 5.3 Other
 
 * First load is 2.34 MB raw / ~450 KB gzip, ~90 % Three.js. Gzip is on ✅ but `Cache-Control: max-age=0` —
   content-hashed `/vendor/*` filenames with `immutable` would make repeat loads nearly free.
@@ -247,7 +285,8 @@ npm install && npm run build && node server.js     # http://localhost:3000
 
 # no browser needed — re-measure every number in this document:
 cd .. && node tools/headless-sim/sim.mjs
-node tools/headless-sim/drawcalls.mjs      # §5 draw calls / instancing
+node tools/headless-sim/drawcalls.mjs      # §5.1 draw calls / instancing
+node tools/headless-sim/subdiv-check.mjs   # §5.2 subdivision surface (watertight, smoothness, cost)
 ```
 
 The harness prints track geometry, per-difficulty AI laps, player pace, checkpoint survivability per skill

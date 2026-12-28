@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { subdivideSurface } from './subdiv.js';
 
 /* Car catalogue. top = m/s, accel = m/s², brake = m/s², handling = multiplier */
 export const CAR_SPECS = {
@@ -197,18 +198,18 @@ function makeWheel(wr, q, dark) {
   return { pivot, spin };
 }
 
-/** Builds a detailed procedural sports car. Forward = +Z, ground at y=0. */
-export function buildCar(id, color, q = 2) {
-  const spec = CAR_SPECS[id] || CAR_SPECS.vortex;
-  const b = spec.body;
-  const M = mats();
-  const root = new THREE.Group();
-  const body = new THREE.Group();
-  root.add(body);
-  const paint = makePaint(color, q);
-  const hl = b.L / 2, W = b.W, wb = b.wb, wr = b.wr, ar = wr + 0.1, y0 = 0.3;
+/**
+ * Level-1 subdivision quadruples the triangle count, so it is reserved for the
+ * ultra preset — and only for geometry that is not instanced (see ANALYSIS.md §5.3).
+ */
+const SUBDIV_QUALITY = 3;
+function smoothSurface(geo, q) {
+  return q >= SUBDIV_QUALITY ? subdivideSurface(geo, 1) : geo;
+}
 
-  // --- main shell (side profile extruded across the width)
+/** The shell's side profile, extruded across the width (before subdivision). */
+export function carShellGeometry(b, q) {
+  const hl = b.L / 2, W = b.W, wb = b.wb, wr = b.wr, ar = wr + 0.1, y0 = 0.3;
   const s = new THREE.Shape();
   s.moveTo(-hl, y0 + 0.06);
   s.lineTo(-wb - ar, y0);
@@ -222,13 +223,18 @@ export function buildCar(id, color, q = 2) {
   s.quadraticCurveTo(-hl + 0.3, b.tailY + 0.02, -hl, b.tailY - 0.06);
   s.lineTo(-hl - 0.03, y0 + 0.06);
   const depth = W - 0.24;
-  const shellGeo = new THREE.ExtrudeGeometry(s, { depth, bevelEnabled: true, bevelThickness: 0.12, bevelSize: 0.08, bevelSegments: q >= 2 ? 4 : 2, curveSegments: q >= 2 ? 14 : 7 });
-  shellGeo.translate(0, 0, -depth / 2);
-  shellGeo.rotateY(-Math.PI / 2);
-  const shell = new THREE.Mesh(shellGeo, paint);
-  body.add(shell);
+  const geo = new THREE.ExtrudeGeometry(s, {
+    depth, bevelEnabled: true, bevelThickness: 0.12, bevelSize: 0.08,
+    bevelSegments: q >= 2 ? 4 : 2, curveSegments: q >= 2 ? 14 : 7,
+  });
+  geo.translate(0, 0, -depth / 2);
+  geo.rotateY(-Math.PI / 2);
+  return geo;
+}
 
-  // --- cabin glass
+/** The glasshouse, extruded the same way (before subdivision). */
+export function carCabinGeometry(b, q) {
+  const W = b.W;
   const cs = new THREE.Shape();
   cs.moveTo(b.cabF + 0.05, b.beltY - 0.02);
   cs.quadraticCurveTo(b.roofF + 0.3, b.cabTop - 0.02, b.roofF, b.cabTop);
@@ -236,10 +242,32 @@ export function buildCar(id, color, q = 2) {
   cs.quadraticCurveTo(b.cabB + 0.2, b.cabTop - 0.06, b.cabB - 0.05, b.beltY + 0.02);
   cs.lineTo(b.cabF + 0.05, b.beltY - 0.02);
   const cabD = W * 0.78 - 0.2;
-  const cabGeo = new THREE.ExtrudeGeometry(cs, { depth: cabD, bevelEnabled: true, bevelThickness: 0.1, bevelSize: 0.06, bevelSegments: 2, curveSegments: 8 });
-  cabGeo.translate(0, 0, -cabD / 2);
-  cabGeo.rotateY(-Math.PI / 2);
-  body.add(new THREE.Mesh(cabGeo, M.glass));
+  const geo = new THREE.ExtrudeGeometry(cs, {
+    depth: cabD, bevelEnabled: true, bevelThickness: 0.1, bevelSize: 0.06,
+    bevelSegments: 2, curveSegments: 8,
+  });
+  geo.translate(0, 0, -cabD / 2);
+  geo.rotateY(-Math.PI / 2);
+  return geo;
+}
+
+/** Builds a detailed procedural sports car. Forward = +Z, ground at y=0. */
+export function buildCar(id, color, q = 2) {
+  const spec = CAR_SPECS[id] || CAR_SPECS.vortex;
+  const b = spec.body;
+  const M = mats();
+  const root = new THREE.Group();
+  const body = new THREE.Group();
+  root.add(body);
+  const paint = makePaint(color, q);
+  const hl = b.L / 2, W = b.W, wb = b.wb, wr = b.wr, ar = wr + 0.1, y0 = 0.3;
+
+  // --- main shell (side profile extruded across the width)
+  const shell = new THREE.Mesh(smoothSurface(carShellGeometry(b, q), q), paint);
+  body.add(shell);
+
+  // --- cabin glass
+  body.add(new THREE.Mesh(smoothSurface(carCabinGeometry(b, q), q), M.glass));
   // painted roof panel
   const roofLen = Math.max(0.3, b.roofF - b.roofB);
   const roof = box(W * 0.72, 0.05, roofLen, paint, 0, b.cabTop + 0.085, (b.roofF + b.roofB) / 2);
