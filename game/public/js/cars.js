@@ -109,28 +109,89 @@ function box(w, h, d, mat, x, y, z) {
   return m;
 }
 
+/** Concatenate geometries (index-free) — used to bake spokes into the rim, and to batch panels. */
+function mergeGeos(list) {
+  const pos = [], nor = [], uv = [];
+  for (const g0 of list) {
+    const g = g0.index ? g0.toNonIndexed() : g0;
+    pos.push(...g.attributes.position.array);
+    nor.push(...g.attributes.normal.array);
+    if (g.attributes.uv) uv.push(...g.attributes.uv.array);
+    else for (let i = 0; i < g.attributes.position.count; i++) uv.push(0, 0);
+  }
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  out.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
+  out.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  return out;
+}
+
+/**
+ * Collapses a group's static child meshes into one mesh per material.
+ *
+ * A car body is ~24 boxes and extrusions that never move relative to each other,
+ * so it cost 24 draw calls for nothing. Baking each child's transform into its
+ * geometry and merging per material gives the identical surface in ~8 calls.
+ */
+function mergeByMaterial(group) {
+  const byMat = new Map();
+  for (const child of [...group.children]) {
+    if (!child.isMesh || child.isInstancedMesh || child.children.length) continue;
+    child.updateMatrix();
+    const geo = child.geometry.clone().applyMatrix4(child.matrix);
+    let e = byMat.get(child.material);
+    if (!e) { e = { geos: [], cast: false, receive: false }; byMat.set(child.material, e); }
+    e.geos.push(geo);
+    e.cast = e.cast || child.castShadow;
+    e.receive = e.receive || child.receiveShadow;
+    group.remove(child);
+  }
+  for (const [mat, e] of byMat) {
+    const mesh = new THREE.Mesh(e.geos.length === 1 ? e.geos[0] : mergeGeos(e.geos), mat);
+    mesh.castShadow = e.cast;
+    mesh.receiveShadow = e.receive;
+    group.add(mesh);
+  }
+}
+
+const wheelGeoCache = new Map();
+/** Every wheel of a model is identical: build tyre/rim/hub/caliper geometries once. */
+function wheelGeos(wr, q, dark) {
+  const key = `${wr}|${q}|${dark ? 1 : 0}`;
+  const hit = wheelGeoCache.get(key);
+  if (hit) return hit;
+  const seg = q >= 2 ? 26 : 14;
+  const rimParts = [new THREE.CylinderGeometry(wr * 0.68, wr * 0.68, 0.31, seg).rotateZ(Math.PI / 2)];
+  const out = {
+    tire: new THREE.CylinderGeometry(wr, wr, 0.3, seg).rotateZ(Math.PI / 2),
+    // the 5 spokes share the rim's material and never move relative to it: bake them in
+    rim: null,
+    hub: null,
+    caliper: null,
+  };
+  if (q >= 1) {
+    for (let i = 0; i < 5; i++) rimParts.push(new THREE.BoxGeometry(0.33, wr * 1.22, 0.07).rotateX((i / 5) * Math.PI));
+    out.hub = new THREE.CylinderGeometry(wr * 0.62, wr * 0.62, 0.315, seg).rotateZ(Math.PI / 2);
+    out.caliper = new THREE.BoxGeometry(0.12, 0.18, 0.2);
+  }
+  out.rim = mergeGeos(rimParts);
+  for (const g of Object.values(out)) if (g) g.userData.shared = true;
+  wheelGeoCache.set(key, out);
+  return out;
+}
+
 function makeWheel(wr, q, dark) {
   const M = mats();
   const pivot = new THREE.Group();
   const spin = new THREE.Group();
   pivot.add(spin);
-  const seg = q >= 2 ? 26 : 14;
-  const tire = new THREE.Mesh(new THREE.CylinderGeometry(wr, wr, 0.3, seg), M.tire);
-  tire.rotation.z = Math.PI / 2;
-  spin.add(tire);
-  const rim = new THREE.Mesh(new THREE.CylinderGeometry(wr * 0.68, wr * 0.68, 0.31, seg), dark ? M.darkRim : M.rim);
-  rim.rotation.z = Math.PI / 2;
-  spin.add(rim);
-  if (q >= 1) {
-    const hub = new THREE.Mesh(new THREE.CylinderGeometry(wr * 0.62, wr * 0.62, 0.315, seg), M.black);
-    hub.rotation.z = Math.PI / 2;
-    spin.add(hub);
-    for (let i = 0; i < 5; i++) {
-      const sp = new THREE.Mesh(new THREE.BoxGeometry(0.33, wr * 1.22, 0.07), dark ? M.darkRim : M.rim);
-      sp.rotation.x = (i / 5) * Math.PI;
-      spin.add(sp);
-    }
-    const cal = box(0.12, 0.18, 0.2, M.caliper, 0, wr * 0.32, -0.1);
+  const G = wheelGeos(wr, q, dark);
+  spin.add(new THREE.Mesh(G.tire, M.tire));
+  spin.add(new THREE.Mesh(G.rim, dark ? M.darkRim : M.rim));
+  if (G.hub) {
+    spin.add(new THREE.Mesh(G.hub, M.black));
+    const cal = new THREE.Mesh(G.caliper, M.caliper);
+    cal.position.set(0, wr * 0.32, -0.1);
     pivot.add(cal);
   }
   return { pivot, spin };
@@ -223,6 +284,9 @@ export function buildCar(id, color, q = 2) {
     body.add(box(0.28, 0.01, roofLen, stripe, 0, b.cabTop + 0.115, (b.roofF + b.roofB) / 2));
   }
 
+  // one mesh per material instead of ~24 individual panels
+  mergeByMaterial(body);
+
   // --- wheels (front = +Z)
   const wheels = [];
   const dark = spec.tier % 2 === 0;
@@ -254,69 +318,97 @@ const TRAFFIC_TYPES = {
 };
 export const TRAFFIC_COLORS = ['#d9d9d9', '#3b3f48', '#8a1c1c', '#1d3557', '#f1f1f1', '#6c757d', '#2a9d8f', '#e9c46a', '#264653', '#b5838d'];
 const geoCache = {};
-const tMatCache = {};
-function tMat(color) {
-  const m = (tMatCache[color] ??= new THREE.MeshStandardMaterial({ color, metalness: 0.4, roughness: 0.45 }));
-  m.userData.shared = true;
-  return m;
+
+let trafficMats = null;
+function trafficMaterials() {
+  if (trafficMats) return trafficMats;
+  const M = mats();
+  trafficMats = {
+    body: new THREE.MeshStandardMaterial({ color: 0xffffff, metalness: 0.4, roughness: 0.45 }),
+    trailer: new THREE.MeshStandardMaterial({ color: 0xe8e8e8, metalness: 0.3, roughness: 0.5 }),
+    tail: new THREE.MeshStandardMaterial({ color: 0x440000, emissive: 0xff2020, emissiveIntensity: 1.2 }),
+    glass: M.glass,
+    head: M.head,
+    tire: M.tire,
+    shadow: new THREE.MeshBasicMaterial({ map: blobTexture(), transparent: true, depthWrite: false }),
+  };
+  for (const m of Object.values(trafficMats)) m.userData.shared = true;
+  return trafficMats;
 }
 
-export function buildTraffic(type, color, q) {
+function trafficGeos(type) {
   const t = TRAFFIC_TYPES[type];
-  const M = mats();
-  const root = new THREE.Group();
-  const key = type;
-  if (!geoCache[key]) {
-    geoCache[key] = {
-      body: new THREE.BoxGeometry(t.W, t.H, t.L),
-      cab: t.cabH ? new THREE.BoxGeometry(t.W * 0.86, t.cabH, t.cabL) : null,
-      wheel: new THREE.CylinderGeometry(type === 'truck' ? 0.5 : 0.34, type === 'truck' ? 0.5 : 0.34, 0.28, 12).rotateZ(Math.PI / 2),
-      light: new THREE.BoxGeometry(0.4, 0.14, 0.05),
-    };
-  }
-  const G = geoCache[key];
-  for (const g of Object.values(G)) if (g) g.userData.shared = true;
+  const c = (geoCache[type] ??= {});
+  c.body ??= new THREE.BoxGeometry(t.W, t.H, t.L);
+  if (t.cabH) c.cab ??= new THREE.BoxGeometry(t.W * 0.86, t.cabH, t.cabL);
   const wr = type === 'truck' ? 0.5 : 0.34;
-  const mat = tMat(color);
+  c.wheel ??= new THREE.CylinderGeometry(wr, wr, 0.28, 12).rotateZ(Math.PI / 2);
+  c.light ??= new THREE.BoxGeometry(0.4, 0.14, 0.05);
   if (type === 'truck') {
-    const trailer = new THREE.Mesh(new THREE.BoxGeometry(t.W, 2.6, 7.0), tMat('#e8e8e8'));
-    trailer.position.set(0, wr + 1.45, -1.2);
-    root.add(trailer);
-    const cab = new THREE.Mesh(new THREE.BoxGeometry(t.W, 2.2, 2.2), mat);
-    cab.position.set(0, wr + 1.2, 3.55);
-    root.add(cab);
-    const ws = new THREE.Mesh(new THREE.BoxGeometry(t.W * 0.9, 0.9, 0.05), M.glass);
-    ws.position.set(0, wr + 1.75, 4.66);
-    root.add(ws);
-  } else {
-    const b = new THREE.Mesh(G.body, mat);
-    b.position.y = wr + t.H / 2 - 0.05;
-    root.add(b);
-    if (G.cab) {
-      const c = new THREE.Mesh(G.cab, M.glass);
-      c.position.set(0, wr + t.H + t.cabH / 2 - 0.06, t.cabZ);
-      root.add(c);
-    }
+    c.trailer ??= new THREE.BoxGeometry(t.W, 2.6, 7.0);
+    c.cabBox ??= new THREE.BoxGeometry(t.W, 2.2, 2.2);
+    c.windshield ??= new THREE.BoxGeometry(t.W * 0.9, 0.9, 0.05);
   }
-  const tail = new THREE.MeshStandardMaterial({ color: 0x440000, emissive: 0xff2020, emissiveIntensity: 1.2 });
-  const hz = t.L / 2;
-  for (const sx of [-1, 1]) {
-    const l = new THREE.Mesh(G.light, tail);
-    l.position.set(sx * (t.W / 2 - 0.3), wr + 0.55, -hz - 0.03);
-    root.add(l);
-    const h = new THREE.Mesh(G.light, M.head);
-    h.position.set(sx * (t.W / 2 - 0.3), wr + 0.45, hz + 0.03);
-    root.add(h);
-    for (const z of type === 'truck' ? [3.6, -2.5, -4.0] : [hz - 0.95, -hz + 0.95]) {
-      const w = new THREE.Mesh(G.wheel, M.tire);
-      w.position.set(sx * (t.W / 2 - 0.12), wr, z);
-      root.add(w);
-    }
-  }
-  root.add(makeBlobShadow(t.W * 1.3, t.L * 1.1));
-  if (q >= 2) root.traverse((o) => { if (o.isMesh && o.geometry.type !== 'PlaneGeometry') o.castShadow = true; });
-  return { root, L: t.L, W: t.W, type };
+  for (const g of Object.values(c)) g.userData.shared = true;
+  return c;
 }
+
+const shadowPlane = new THREE.PlaneGeometry(1, 1);
+shadowPlane.userData.shared = true;
+
+function trafficPart(geo, mat, pos, { rotX = 0, scale = null, colored = false, renderOrder = 0 } = {}) {
+  const m = new THREE.Matrix4();
+  m.compose(
+    new THREE.Vector3(pos[0], pos[1], pos[2]),
+    rotX ? new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), rotX) : new THREE.Quaternion(),
+    scale ? new THREE.Vector3(scale[0], scale[1], scale[2]) : new THREE.Vector3(1, 1, 1),
+  );
+  return { geo, mat, matrix: m, colored, renderOrder, noShadow: renderOrder > 0 };
+}
+
+const trafficLayouts = new Map();
+
+/**
+ * Describes a traffic vehicle as a list of rigid parts (geometry + material +
+ * local transform) instead of a tree of meshes, so a whole fleet can be drawn
+ * with one InstancedMesh per part. Cars never steer or spin their wheels, so
+ * nothing about them needs an individual Object3D.
+ */
+export function trafficLayout(type) {
+  const hit = trafficLayouts.get(type);
+  if (hit) return hit;
+  const t = TRAFFIC_TYPES[type];
+  const M = trafficMaterials();
+  const G = trafficGeos(type);
+  const wr = type === 'truck' ? 0.5 : 0.34;
+  const hz = t.L / 2;
+  const parts = [];
+
+  if (type === 'truck') {
+    parts.push(trafficPart(G.trailer, M.trailer, [0, wr + 1.45, -1.2]));
+    parts.push(trafficPart(G.cabBox, M.body, [0, wr + 1.2, 3.55], { colored: true }));
+    parts.push(trafficPart(G.windshield, M.glass, [0, wr + 1.75, 4.66]));
+  } else {
+    parts.push(trafficPart(G.body, M.body, [0, wr + t.H / 2 - 0.05, 0], { colored: true }));
+    if (G.cab) parts.push(trafficPart(G.cab, M.glass, [0, wr + t.H + t.cabH / 2 - 0.06, t.cabZ]));
+  }
+  for (const sx of [-1, 1]) {
+    parts.push(trafficPart(G.light, M.tail, [sx * (t.W / 2 - 0.3), wr + 0.55, -hz - 0.03]));
+    parts.push(trafficPart(G.light, M.head, [sx * (t.W / 2 - 0.3), wr + 0.45, hz + 0.03]));
+    for (const z of type === 'truck' ? [3.6, -2.5, -4.0] : [hz - 0.95, -hz + 0.95]) {
+      parts.push(trafficPart(G.wheel, M.tire, [sx * (t.W / 2 - 0.12), wr, z]));
+    }
+  }
+  // contact shadow, same footprint/height as makeBlobShadow()
+  parts.push(trafficPart(shadowPlane, M.shadow, [0, 0.04, 0], {
+    rotX: -Math.PI / 2, scale: [t.W * 1.3, t.L * 1.1, 1], renderOrder: 1,
+  }));
+
+  const out = { L: t.L, W: t.W, type, parts };
+  trafficLayouts.set(type, out);
+  return out;
+}
+
 export const TRAFFIC_LIST = ['sedan', 'sedan', 'sedan', 'suv', 'suv', 'van', 'truck'];
 
 /* ---------------- name tags ---------------- */

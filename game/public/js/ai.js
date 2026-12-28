@@ -1,5 +1,10 @@
-import { buildCar, carStats, buildTraffic, TRAFFIC_LIST, TRAFFIC_COLORS, makeNameTag, disposeModel } from './cars.js';
+import * as THREE from 'three';
+import { buildCar, carStats, trafficLayout, TRAFFIC_LIST, TRAFFIC_COLORS, makeNameTag, disposeModel } from './cars.js';
 import { LANES } from './track.js';
+
+const _mCar = new THREE.Matrix4(), _mPart = new THREE.Matrix4();
+const _qy = new THREE.Quaternion(), _p = new THREE.Vector3(), _one = new THREE.Vector3(1, 1, 1);
+const _up = new THREE.Vector3(0, 1, 0), _col = new THREE.Color();
 
 /**
  * Corner speed the *player's* arcade model allows at curvature k.
@@ -135,12 +140,55 @@ export class TrafficSystem {
   constructor(scene, track, q, count) {
     this.scene = scene;
     this.track = track;
+    this.q = q;
     this.cars = [];
+    this.fleets = [];
+
+    // One InstancedMesh per (vehicle type, part) for the whole fleet: traffic cars are
+    // rigid, so 33 cars used to cost 375 draw calls and now cost ~26.
+    const counts = new Map();
     for (let i = 0; i < count; i++) {
       const type = TRAFFIC_LIST[i % TRAFFIC_LIST.length];
-      const m = buildTraffic(type, TRAFFIC_COLORS[i % TRAFFIC_COLORS.length], q);
-      scene.add(m.root);
-      this.cars.push({ m, root: m.root, len: m.L, wid: m.W, type, s: 0, lat: 0, lane: 0, speed: 20, base: 20, x: 0, z: 0, h: 0, vx: 0, vz: 0, rel: 0, hitT: 0, nm: false });
+      counts.set(type, (counts.get(type) || 0) + 1);
+    }
+    const byType = new Map();
+    for (const [type, n] of counts) {
+      const layout = trafficLayout(type);
+      const meshes = layout.parts.map((part) => {
+        const mesh = new THREE.InstancedMesh(part.geo, part.mat, n);
+        mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+        mesh.frustumCulled = false; // instances are spread over ~1 km of highway
+        mesh.castShadow = q >= 2 && !part.noShadow;
+        mesh.renderOrder = part.renderOrder;
+        scene.add(mesh);
+        return mesh;
+      });
+      const fleet = { type, layout, meshes, next: 0 };
+      byType.set(type, fleet);
+      this.fleets.push(fleet);
+    }
+
+    for (let i = 0; i < count; i++) {
+      const type = TRAFFIC_LIST[i % TRAFFIC_LIST.length];
+      const fleet = byType.get(type);
+      const idx = fleet.next++;
+      const paint = TRAFFIC_COLORS[i % TRAFFIC_COLORS.length];
+      fleet.layout.parts.forEach((part, pi) => {
+        if (part.colored) fleet.meshes[pi].setColorAt(idx, _col.set(paint));
+      });
+      this.cars.push({ fleet, idx, len: fleet.layout.L, wid: fleet.layout.W, type, s: 0, lat: 0, lane: 0, speed: 20, base: 20, x: 0, z: 0, h: 0, vx: 0, vz: 0, rel: 0, hitT: 0, nm: false });
+    }
+    for (const fleet of this.fleets) {
+      for (const mesh of fleet.meshes) if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    }
+  }
+  /** Writes this car's transform into every part of its fleet. */
+  write(c) {
+    _qy.setFromAxisAngle(_up, c.h);
+    _mCar.compose(_p.set(c.x, 0, c.z), _qy, _one);
+    const parts = c.fleet.layout.parts;
+    for (let pi = 0; pi < parts.length; pi++) {
+      c.fleet.meshes[pi].setMatrixAt(c.idx, _mPart.multiplyMatrices(_mCar, parts[pi].matrix));
     }
   }
   spawn(c, s) {
@@ -189,15 +237,20 @@ export class TrafficSystem {
       c.x = p.x; c.z = p.z;
       c.h = Math.atan2(p.tx, p.tz);
       c.vx = p.tx * c.speed; c.vz = p.tz * c.speed;
-      c.root.position.set(c.x, 0, c.z);
-      c.root.rotation.y = c.h;
+      this.write(c);
+    }
+    for (const fleet of this.fleets) {
+      for (const mesh of fleet.meshes) mesh.instanceMatrix.needsUpdate = true;
     }
   }
   dispose() {
-    for (const c of this.cars) {
-      this.scene.remove(c.root);
-      disposeModel(c.m);
+    for (const fleet of this.fleets) {
+      for (const mesh of fleet.meshes) {
+        this.scene.remove(mesh);
+        mesh.dispose(); // frees the per-instance buffers; geometry/materials are cached
+      }
     }
+    this.fleets = [];
     this.cars = [];
   }
 }

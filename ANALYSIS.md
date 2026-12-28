@@ -192,6 +192,42 @@ limit but still no auth.
 
 ## 5. Performance notes
 
+### 5.1 Instancing / draw-call audit — **FIXED**
+
+Measured with `node tools/headless-sim/drawcalls.mjs`, which builds the real scene graphs and counts what
+the GPU is actually asked to submit (one call per `Mesh`, one per `InstancedMesh`).
+
+| Scene (quality) | Draw calls before | after | Instances | Triangles |
+|---|---|---|---|---|
+| Whole circuit, q0–q3 | 14 | **14** | 1 078 → 4 898 | unchanged |
+| Endless highway, 8 live chunks (q3) | 62 | 62 | 1 676 | unchanged |
+| 1 player car (q3) | 57 | **25** | — | 4 k, unchanged |
+| 6 player/AI cars (q3) | 342 | **150** | — | 25 k, unchanged |
+| 33 traffic cars (q3) | 375 | **47** | 375 | 9 k, unchanged |
+| **Worst case: world + 33 traffic + 6 cars** | **731** | **211** (−71 %) | 5 273 | 203 k, unchanged |
+
+Scenery was already fully instanced (trees, lamps, buildings — an entire circuit is 14 draw calls for ~4 900
+objects). The cost was hiding in the vehicles, which were built mesh-by-mesh:
+
+* **Traffic fleet → `InstancedMesh` per (type, part).** Traffic cars are rigid — they never steer or spin
+  wheels — so `buildTraffic()` returning a tree of ~11 meshes per car became `trafficLayout()`, which returns
+  the parts (geometry + material + local transform) and lets `TrafficSystem` draw the whole fleet with 47
+  instanced meshes. Paint is per instance via `instanceColor`; the per-car tail-light and contact-shadow
+  materials (80 materials for 33 cars) collapsed to 7 shared ones.
+* **Player/AI car body → one mesh per material.** `mergeByMaterial()` bakes each static panel's transform
+  into its geometry and merges per material, so ~24 panels become 8 calls. Identical surface, identical
+  triangles.
+* **Wheel geometry is now shared and the 5 spokes are baked into the rim** (9 meshes → 4 per wheel, 36 → 16
+  per car) instead of being rebuilt for every wheel of every car (342 geometries for 6 identical cars → 58).
+* Per-frame cost of the instanced path: **0.07 ms** for 33 cars of matrix writes, 0.12 ms for the whole
+  traffic update (Node, same modules the browser runs).
+
+Two structural checks guard the change: triangle counts are **identical** before/after in every row above,
+and `instanceMatrix × inverse(partMatrix)` reconstructs each car's transform to within `3e-5 m` (float32
+storage) — i.e. the cars are drawn exactly where the old per-mesh code put them.
+
+### 5.2 Other
+
 * First load is 2.34 MB raw / ~450 KB gzip, ~90 % Three.js. Gzip is on ✅ but `Cache-Control: max-age=0` —
   content-hashed `/vendor/*` filenames with `immutable` would make repeat loads nearly free.
 * The speed-line canvas clears a 0.75× viewport **every frame** even below the 130 km/h trigger
@@ -211,6 +247,7 @@ npm install && npm run build && node server.js     # http://localhost:3000
 
 # no browser needed — re-measure every number in this document:
 cd .. && node tools/headless-sim/sim.mjs
+node tools/headless-sim/drawcalls.mjs      # §5 draw calls / instancing
 ```
 
 The harness prints track geometry, per-difficulty AI laps, player pace, checkpoint survivability per skill
