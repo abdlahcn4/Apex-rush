@@ -64,8 +64,28 @@ function send(res, status, type, body) {
   res.end(body);
 }
 
+/** Download endpoints for the two shippable artifacts. */
+function serveDownload(res, file, name, type) {
+  if (!fs.existsSync(file)) return false;
+  res.writeHead(200, {
+    "Content-Type": type,
+    "Content-Length": fs.statSync(file).size,
+    "Content-Disposition": `attachment; filename="${name}"`,
+    ...NO_STORE,
+  });
+  fs.createReadStream(file).pipe(res);
+  return true;
+}
+
 function serveFreshAssets(req, res) {
   const url = (req.url || "/").split("?")[0];
+  // shippable downloads
+  if (url === "/download/standalone" || url === "/download/apex-rush.html") {
+    return serveDownload(res, path.join(__dirname, "..", "apex-rush-standalone.html"), "apex-rush.html", "text/html; charset=UTF-8");
+  }
+  if (url === "/download/game.zip" || url === "/download/zip") {
+    return serveDownload(res, path.join(__dirname, "..", "multiplayer-3d-racing-game.zip"), "apex-rush-game.zip", "application/zip");
+  }
   // game modules: served from disk, import-stamped
   const js = /^\/js\/([\w.-]+\.js)$/.exec(url);
   if (js) {
